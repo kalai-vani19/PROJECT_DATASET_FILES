@@ -1,0 +1,22 @@
+{
+  "model": "distilbert-base-uncased",
+  "t_nudge": 0.9088,
+  "t_block": 0.9939,
+  "test_toxic": 695,
+  "test_non_toxic": 9305,
+  "toxic_blocked": 190,
+  "toxic_nudged": 230,
+  "toxic_posted": 275,
+  "nontoxic_blocked": 10,
+  "nontoxic_nudged": 187,
+  "nontoxic_posted": 9108,
+  "stopped_rate_blocked_only": 0.2734,
+  "missed_rate_posted": 0.3957,
+  "false_block_rate": 0.0011,
+  "false_nudge_rate": 0.0201,
+  "sensitivity_stopped_if_rho": {
+    "0.2": 0.3396,
+    "0.4": 0.4058,
+    "0.6": 0.4719
+  }
+}
