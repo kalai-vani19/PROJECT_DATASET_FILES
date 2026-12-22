@@ -1,0 +1,13 @@
+{
+  "seed": 42,
+  "threshold_label": 0.5,
+  "n": 50000,
+  "split": [
+    35000,
+    5000,
+    10000
+  ],
+  "transformers": [
+    "distilbert-base-uncased"
+  ]
+}
