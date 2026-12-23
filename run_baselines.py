@@ -1,10 +1,25 @@
-%%writefile run_baselines.py
 """
 Baseline comparison for the abusive-comment detection study.
-Input : CSV with columns comment_text and toxicity (score in [0,1]).
-Output: results_table.csv and run_meta.json.
+
+Input : CSV with columns comment_text and toxicity (Civil Comments, score in [0, 1]).
+Output: results_table.csv, run_meta.json and predictions.pkl (validation and test
+        probabilities and labels for every model, used by intervention_eval.py).
+
+Protocol (matches the manuscript, Sections 2.6-2.7):
+  * label = toxicity >= 0.5
+  * stratified random sample of N comments (seed 42)
+  * stratified 70 / 10 / 20 split into train / validation / test
+  * each model's decision threshold maximises toxic-class F1 on the VALIDATION set,
+    then is applied once to the TEST set
+  * toxic-class precision, recall and F1 with bootstrap 95% CIs, ROC-AUC, PR-AUC,
+    confusion counts and per-comment latency
+
+Usage:
+  python run_baselines.py --data civil_comments.csv --n 50000 --out .
+  python run_baselines.py --data civil_comments.csv --n 50000 --out . \
+      --transformers distilbert-base-uncased        (needs GPU; see README)
 """
-import argparse, json, time
+import argparse, json, pickle, time
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import train_test_split
@@ -19,6 +34,7 @@ from sklearn.metrics import (accuracy_score, precision_recall_fscore_support,
 
 SEED = 42
 THRESHOLD = 0.5
+PREDS = {}   # model name -> (p_val, p_test, y_val, y_test); saved to predictions.pkl
 
 
 def load_sample(path, n, seed):
@@ -31,8 +47,9 @@ def load_sample(path, n, seed):
 
 
 def split(df, seed):
-    tr, rest = train_test_split(df, train_size=2400, stratify=df["label"], random_state=seed)
-    va, te = train_test_split(rest, train_size=600, stratify=rest["label"], random_state=seed)
+    # 70 / 10 / 20 stratified split, so the training set grows with the sample
+    tr, rest = train_test_split(df, test_size=0.30, stratify=df["label"], random_state=seed)
+    va, te = train_test_split(rest, test_size=2 / 3, stratify=rest["label"], random_state=seed)
     return tr, va, te
 
 
@@ -56,6 +73,7 @@ def bootstrap_f1_ci(y, pred, reps=1000, seed=SEED):
 
 
 def latency_ms(predict_one, texts, k=100):
+    """Mean time to score one comment with single-item calls, after a warm-up."""
     sample = list(texts[:k])
     predict_one(sample[0])
     t0 = time.perf_counter()
@@ -65,6 +83,7 @@ def latency_ms(predict_one, texts, k=100):
 
 
 def evaluate(name, p_val, y_val, p_test, y_test, texts_test, predict_one):
+    PREDS[name] = (np.asarray(p_val), np.asarray(p_test), np.asarray(y_val), np.asarray(y_test))
     t = best_threshold(y_val, p_val)
     pred = (p_test >= t).astype(int)
     p, r, f1, _ = precision_recall_fscore_support(y_test, pred, average="binary", zero_division=0)
@@ -89,7 +108,7 @@ def evaluate(name, p_val, y_val, p_test, y_test, texts_test, predict_one):
 def run_traditional(tr, va, te):
     results = []
     vec = TfidfVectorizer(ngram_range=(1, 2), max_features=30000, sublinear_tf=True)
-    Xtr = vec.fit_transform(tr.comment_text)
+    Xtr = vec.fit_transform(tr.comment_text)          # fit on the training split only
     Xva, Xte = vec.transform(va.comment_text), vec.transform(te.comment_text)
     ytr, yva, yte = tr.label.values, va.label.values, te.label.values
     texts = te.comment_text.tolist()
@@ -105,13 +124,16 @@ def run_traditional(tr, va, te):
         clf.fit(Xtr, ytr)
         pv = clf.predict_proba(Xva)[:, 1]
         pt = clf.predict_proba(Xte)[:, 1]
+
         def one(s, clf=clf, vec=vec):
             return clf.predict_proba(vec.transform([s]))[:, 1]
+
         results.append(evaluate(name, pv, yva, pt, yte, texts, one))
     return results
 
 
 def run_transformer(tr, va, te, model_name, epochs=3, max_len=128, lr=2e-5, bs=16):
+    """Fine-tune a transformer classifier. Requires torch, transformers and a GPU."""
     import torch
     from torch.utils.data import DataLoader
     from transformers import AutoTokenizer, AutoModelForSequenceClassification, get_linear_schedule_with_warmup
@@ -129,7 +151,7 @@ def run_transformer(tr, va, te, model_name, epochs=3, max_len=128, lr=2e-5, bs=1
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     steps = epochs * len(dl)
     sch = get_linear_schedule_with_warmup(opt, int(0.1 * steps), steps)
-    loss_fn = torch.nn.CrossEntropyLoss(weight=torch.tensor([1.0, 11.4]).to(dev))
+    loss_fn = torch.nn.CrossEntropyLoss(weight=torch.tensor([1.0, 11.4]).to(dev))  # class weight used in the paper
 
     model.train()
     for _ in range(epochs):
@@ -162,7 +184,7 @@ def run_transformer(tr, va, te, model_name, epochs=3, max_len=128, lr=2e-5, bs=1
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True)
-    ap.add_argument("--n", type=int, default=4000)
+    ap.add_argument("--n", type=int, default=50000)
     ap.add_argument("--transformers", nargs="*", default=[])
     ap.add_argument("--out", default=".")
     args = ap.parse_args(argv)
@@ -178,6 +200,8 @@ def main(argv=None):
 
     table = pd.DataFrame(results)
     table.to_csv(f"{args.out}/results_table.csv", index=False)
+    with open(f"{args.out}/predictions.pkl", "wb") as f:
+        pickle.dump(PREDS, f)
     cols = ["model", "toxic_precision", "toxic_recall", "toxic_f1", "toxic_f1_ci95_low",
             "toxic_f1_ci95_high", "roc_auc", "pr_auc", "accuracy", "latency_ms_per_comment"]
     print(table[cols].round(4).to_string(index=False))
